@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.2.8 (2026-10-18, Go only) -- rebuilt with Go 1.27.2 (security fixes)
+
+- Rebuilt with Go 1.27.2 (fixes in crypto/tls, net/http, net/textproto, html/template, os and the go command). No functional changes.
+
 ## v1.2.7 (2026-09-22, Go only) -- AI console commands never executed on Windows (ConPTY line-ending)
 
 - **Trigger**: even after v1.2.6's `answerMaxTokens` fix was confirmed live
