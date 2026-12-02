@@ -2,6 +2,19 @@
 
 ## v1.3.0 (2026-12-02) -- SECURITY (part 2): /console/exec now wired up and sid-scoped; closes the "Not changed here" gap from v1.2.9
 
+**Test-suite fix (same day, found while syncing `data/` for this release):**
+`tests/ai_helpdesk_test.pl`'s "history roundtrip" section still called
+`ai_new_conv_id()` / `ai_history_save()` / `ai_history_list()`, which no
+longer exist in `aihelplib.pl` -- conversation-id minting, saving, and
+listing moved to the Go daemon months ago (`go/history.go`, covered by
+`go/history_test.go`); only `ai_history_load()` is still used Perl-side
+(by `cs-aihelp.pl`'s `action=load`, the "Resume" button). The stale test
+called an undefined subroutine and aborted the whole functional-test run
+with exit 255 on every CI run. Fixed by rewriting that section to write a
+`conv_<id>.json` fixture in the same format the Go daemon produces and
+exercise `ai_history_load()` against it, instead of round-tripping through
+the removed subs. `tests/run_tests.ps1`: 89 passed, 0 failed.
+
 - **Follow-up to v1.2.9.** That entry flagged, under "Not changed here
   (flagged for a separate decision)", that `/console/exec` and
   `/console/ai-status` still looked up the live AI console session by

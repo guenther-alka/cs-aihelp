@@ -100,19 +100,32 @@ my @docs = ai_retrieve('wie aktiviere ich SMB shares');
 ok(scalar(@docs) > 0, 'RAG: returns hits for SMB question');
 ok($docs[0]{file} =~ /smb|nfs/i, 'RAG: top hit is an SMB/NFS doc (got ' . ($docs[0]{file}//'') . ')') if @docs;
 
-# ---- 6. history roundtrip ----
-my $cid = ai_new_conv_id();
-ok($cid =~ /^\d{8}_\d{6}_[0-9a-f]{8}$/, "history: conv id format ($cid)");
-my $conv = { created => time(), member => 'localhost~127.0.0.1', title => 'Testgespraech',
+# ---- 6. history load (cs_26.12.02: conv id minting, save, and listing
+# moved from Perl to the Go daemon (go/history.go: newConvID/saveConv/
+# listConvs, covered by go/history_test.go) -- aihelplib.pl no longer
+# defines ai_new_conv_id/ai_history_save/ai_history_list. ai_history_load()
+# is the one survivor, still used by cs-aihelp.pl's action=load (the
+# "Resume" button reads a conv_<id>.json the Go daemon wrote). Exercise it
+# here against a hand-written fixture in the same conv_<id>.json format
+# the daemon produces, instead of round-tripping through removed subs. ----
+my $cid = 'testfixture_' . time();
+my $conv = { created => time(), updated => time(), member => 'localhost~127.0.0.1',
+             title => 'Testgespraech',
              messages => [
-                { role => 'user',     ts => time(), text => 'Frage 1' },
+                { role => 'user',      ts => time(), text => 'Frage 1' },
                 { role => 'assistant', ts => time(), text => 'Antwort 1' },
              ] };
-ok(ai_history_save($cid, $conv), 'history: save');
+my $hist_path = ai_history_dir() . "/conv_$cid.json";
+ok(do {
+    open(my $fh, '>', $hist_path) or die "cannot write $hist_path: $!";
+    print $fh encode_json($conv);
+    close $fh;
+    1;
+}, 'history: fixture conv file written');
 my $loaded = ai_history_load($cid);
 ok($loaded && @{$loaded->{messages}} == 2, 'history: load (2 messages)');
-my @list = ai_history_list();
-ok(scalar(@list) >= 1, 'history: list contains the saved conversation');
+ok($loaded->{title} eq 'Testgespraech', 'history: load preserves title');
+unlink $hist_path;
 
 # ---- 7. provider call against the local mock server (openai-compatible) ----
 my $mock = { provider => 'openai', endpoint => 'http://127.0.0.1:19091/chat', model => 'mock', api_key => '' };
