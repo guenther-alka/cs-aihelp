@@ -10,8 +10,16 @@
 #   3. exec_access=exec -> command class in exec_allow  (D2)
 #   4. (UI has already confirmed every exec)
 #
-# Request JSON:  { id, member, cmd }
+# Request JSON:  { id, member, cmd, sid }
 # Response JSON: { ok, output }  or  { ok:0, error }
+#
+# sid (cs_26.12.02, security fix part 2, see CHANGELOG.md): under
+# exec_access=console this is forwarded on to the Go daemon's /console/exec,
+# which uses it to confirm the caller is driving ITS OWN already-unlocked
+# console session (the secret cs-console.pl's ai_open action handed back to
+# this browser), not merely any live session for the claimed member. Unused
+# (and harmless if absent) under exec_access=exec/ro, which still go through
+# the existing &socket() channel below.
 # =============================================================================
 
 use strict; use warnings;
@@ -84,6 +92,23 @@ if ($sess_err) {
     exit;
 }
 
+# cs_rc_26.11.28 security: operator is view-only -> no command execution
+# (same rule as admin.pl _operator_gate; allow with line "aihelp-exec" in
+# _cfg/operator_menus.txt)
+if (((split(/,/, $in{id} // ''))[0] // '') eq 'operator') {
+    my $allowed = 0;
+    if (open(my $fh, '<', "$wpath/_cfg/operator_menus.txt")) {
+        while (my $l = <$fh>) { $l =~ s/#.*//; $l =~ s/^\s+|\s+$//g; $allowed = 1 if $l eq 'aihelp-exec'; }
+        close $fh;
+    }
+    if (!$allowed) {
+        ai_log("exec denied: operator");
+        print "Content-Type: application/json\r\n\r\n"
+            . encode_json({ ok => 0, error => 'Operator: read-only role, exec needs admin' }) . "\n";
+        exit;
+    }
+}
+
 my $member = $in{member} // 'localhost~127.0.0.1';
 &load_group_auth($member);
 
@@ -103,7 +128,44 @@ if (!$allow_ok) {
     exit;
 }
 
-# execute on the selected member via the existing encrypted socket channel
+my %acfg = ai_cfg_read();
+my $exec_access = ai_trim($acfg{exec_access} // 'ro');
+
+if ($exec_access eq 'console') {
+    # cs_26.12.02 (security fix part 2, see CHANGELOG.md): route through the
+    # live AI console session (Go daemon's /console/exec) instead of the
+    # plain non-interactive &socket() dispatcher below -- this is what
+    # actually makes exec_access=console mean "runs in the unlocked
+    # interactive shell" rather than silently falling back to the same
+    # one-shot execution exec_access=exec uses (see cs-console.info Finding
+    # 4.2, which incorrectly claimed this wiring already existed).
+    my $sid = $in{sid} // '';
+    my $resp_raw = ai_daemon_call('/console/exec',
+        encode_json({ member => $member, cmd => $cmd, sid => $sid }), 0);
+    my $resp;
+    eval { $resp = decode_json($resp_raw // '') } if defined $resp_raw && $resp_raw ne '';
+    if (!$resp) {
+        ai_log("exec console: daemon unreachable member=$member");
+        print "Content-Type: application/json\r\n\r\n"
+            . encode_json({ ok => 0, error => 'AI daemon unreachable' }) . "\n";
+        exit;
+    }
+    if (!$resp->{ok}) {
+        ai_log("exec console denied/failed: " . ($resp->{error} // '?') . " member=$member");
+        print "Content-Type: application/json\r\n\r\n"
+            . encode_json({ ok => 0, error => ($resp->{error} // 'exec failed') }) . "\n";
+        exit;
+    }
+    my $out = defined $resp->{output} ? $resp->{output} : '';
+    $out = substr($out, 0, 16000) if length($out) > 16000;   # cap output size
+    ai_log("exec console ok: cmd_len=" . length($cmd) . " out_len=" . length($out) . " member=$member");
+    print "Content-Type: application/json\r\n\r\n"
+        . encode_json({ ok => 1, output => $out }) . "\n";
+    exit;
+}
+
+# exec_access=exec (or legacy ro that somehow reached here): execute on the
+# selected member via the existing encrypted socket channel.
 my $ip = $current{member_ip} // '127.0.0.1';
 my $out = '';
 eval {

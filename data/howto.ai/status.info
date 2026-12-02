@@ -10,7 +10,8 @@ prints them as plain text -- designed to be handed to an AI for evaluation
 (e.g. as AI Helpdesk context). It never modifies anything; every command is
 status/health output only. No CPAN dependencies (File::Glob is core).
 
-  Script:   /opt/csweb-gui/data/cs_server/tools/scripts/status.pl
+  Script:   /opt/csweb-gui/data/cs_server/scripts/status.pl
+            (cs_26.08.27b: moved out of tools/scripts/ into cs_server's own scripts/)
   Short:    "status xxx"  -- a server.pl socket short command (cs_26.08.27),
             NOT a separate wrapper script. See section 8 for the exact
             protocol/implementation.
@@ -91,10 +92,21 @@ status/health output only. No CPAN dependencies (File::Glob is core).
   for the detected OS (see section 5). Read-only status, nothing changed.
   For INTERPRETING a "status os" snapshot (what is normal, red flags, how
   to structure the analysis) see data/howto.ai/status-os-guide.info.
-  Every command set ends with a PROCESS SNAPSHOT (cs_26.08.27): the top
-  processes by memory (ps --sort=-rss / ps -r / prstat / Get-Process) and
-  the napp-it daemons webserver.pl / server.pl / monitor.pl / watchdog.pl
-  (on Windows: the running perl.exe daemons) with PID + RSS.
+  Every command set ends with a PROCESS SNAPSHOT (cs_26.08.27, fixed
+  cs_26.08.27b -- "watchdog.pl" never existed in cs_server/, replaced with
+  the real 4th backend process "auto.pl"; cs-aihelp, the Go AI Helpdesk
+  daemon, added to the match on every OS since it is now a core
+  always-running backend component too): the top processes by memory
+  (ps --sort=-rss / ps -r / prstat / Get-Process) and the napp-it daemons
+  webserver.pl / server.pl / monitor.pl / auto.pl / cs-aihelp (on Windows:
+  the matching perl.exe daemons plus cs-aihelp.exe by name) with PID + RSS.
+  illumos/Solaris also gained this process-snapshot line (cs_26.08.27b --
+  every other OS branch already had one, Solaris was the sole exception).
+  Linux and Proxmox additionally gained an SSH/auth-failure check
+  (journalctl -u ssh -p err + grep on /var/log/auth.log, cs_26.08.27b),
+  matching what FreeBSD/Solaris already did -- previously only those two
+  (plus macOS's unified-log error filter) surfaced authentication
+  failures, leaving Linux/Proxmox with no equivalent signal.
   Windows additionally reports the System event-log errors (Level 1/2,
   last hour), the Kernel-Power events (41/1074/6008 -- reboot/crash
   cause) and the Application event-log errors (Level 1/2, last hour). All
@@ -138,13 +150,18 @@ FreeBSD:
   tail -40 /var/log/messages; for s in $(service -e); do service $s
   onestatus >/dev/null 2>&1 || echo "FAILED: $s"; done;
   grep -iE 'failed|authentication' /var/log/auth.log | tail -10;
-  sysctl -a | grep -i temperature
+  sysctl -a | grep -i temperature; ps -axo pid,rss,comm -r | head -15;
+  ps -axo pid,rss,args | grep -E napp-it-daemons (see above)
 
 Linux (generic):
   uptime; free -h; df -h; systemctl --failed 2>/dev/null;
   journalctl -p err -b --no-pager 2>/dev/null | tail -20;
   dmesg -T 2>/dev/null | grep -iE 'error|fail' | tail -30;
-  iostat -x 2>/dev/null || iostat 2>/dev/null
+  iostat -x 2>/dev/null || iostat 2>/dev/null;
+  journalctl -u ssh -p err -b --no-pager 2>/dev/null | tail -10;
+  grep -iE 'failed|authentication failure' /var/log/auth.log 2>/dev/null
+  | tail -10; ps -eo pid,user,rss,comm --sort=-rss | head -15;
+  ps -eo pid,rss,args | grep -E napp-it-daemons (see above)
 
 Proxmox VE (generic Linux status + Proxmox specifics):
   uptime; free -h; df -h; systemctl --failed 2>/dev/null;
@@ -153,27 +170,37 @@ Proxmox VE (generic Linux status + Proxmox specifics):
   iostat -x 2>/dev/null || iostat 2>/dev/null;
   pveversion; pvecm status; qm list; pct list; pvesm status;
   journalctl -u pve-cluster -u corosync -u pveproxy -p err -b --no-pager
-  | tail -20; ha-manager status
+  | tail -20; ha-manager status;
+  journalctl -u ssh -p err -b --no-pager 2>/dev/null | tail -10;
+  grep -iE 'failed|authentication failure' /var/log/auth.log 2>/dev/null
+  | tail -10; ps -eo pid,user,rss,comm --sort=-rss | head -15;
+  ps -eo pid,rss,args | grep -E napp-it-daemons (see above)
 
 illumos / Solaris (fmd fault log included):
   uname -a; uptime; prtconf | grep -i memory; prstat -a 1 2 | head -15;
   vmstat 1 2; swap -l; df -h; iostat -xn 1 2; netstat -i;
   dmesg | grep -iE 'error|fail' | tail -30; tail -40 /var/adm/messages;
   fmadm faulty; fmdump -v | tail -20; svcs -xv | head -30;
-  grep -iE 'failed|authentication' /var/adm/messages | tail -10
+  grep -iE 'failed|authentication' /var/adm/messages | tail -10;
+  prstat -s size -n 15 1 1; ps -eo pid,rss,args | grep -E napp-it-daemons
+  (see above -- cs_26.08.27b: Solaris previously had no process-snapshot
+  line at all, unlike every other OS branch here)
 
 macOS:
   sw_vers; uname -a; uptime; sysctl -n machdep.cpu.brand_string hw.ncpu
   hw.memsize; vm_stat; top -l 1 -n 15 | head -15; df -h; iostat -d 1 2;
   netstat -i; log show --last 30m --style compact --level error | tail -40;
-  dmesg | tail -30; launchctl list | grep -v com.apple; last | head -20
+  dmesg | tail -30; launchctl list | grep -v com.apple; last | head -20;
+  ps aux -r | head -15; ps aux | grep -E napp-it-daemons (see above)
 
 Windows (PowerShell):
   OS caption/version/build + uptime + RAM (total/free); CPU model + load;
   failed automatic services; top-15 processes by memory (RSS) plus the
-  perl.exe napp-it daemons; System event-log errors of the last hour;
-  Kernel-Power events (reboot/crash cause); Application event-log errors
-  of the last hour; network adapter errors/discards. All read-only.
+  napp-it daemons (perl.exe processes running webserver.pl/server.pl/
+  monitor.pl/auto.pl, and cs-aihelp.exe by process name); System
+  event-log errors of the last hour; Kernel-Power events (reboot/crash
+  cause); Application event-log errors of the last hour; network adapter
+  errors/discards. All read-only.
 
 6. PARTICULARITIES
 ------------------
@@ -185,10 +212,13 @@ Windows (PowerShell):
 - illumos/Solaris os includes the fmd fault log (fmadm faulty + fmdump -v),
   macOS os the unified log (log show), Windows os the System event log.
 - status os on every OS ends with a process snapshot (top memory + the
-  napp-it daemons); Windows additionally reports the Kernel-Power and
+  napp-it daemons webserver.pl/server.pl/monitor.pl/auto.pl/cs-aihelp,
+  cs_26.08.27b); Windows additionally reports the Kernel-Power and
   Application event logs. All Get-WinEvent calls use
   -ErrorAction SilentlyContinue (empty logs are silently empty, not an
   error).
+- Linux/Proxmox gained an SSH/auth-failure check (cs_26.08.27b), matching
+  FreeBSD/Solaris/macOS -- see section 3.5.
 - Output caps: "cs" and "jobs" cap each file at 12000 chars; pool/disk/os
   return the raw tool output.
 
@@ -202,7 +232,7 @@ Windows (PowerShell):
   Get-Command (Windows); without an elevated Windows shell smartctl
   reports "Open failed: ... Error=5" (access denied) for non-system disks.
 - On the illumos/FreeBSD server, make the script executable once:
-      chmod +x /opt/csweb-gui/data/cs_server/tools/scripts/status.pl
+      chmod +x /opt/csweb-gui/data/cs_server/scripts/status.pl
 
 8. SERVER.PL SHORT COMMAND -- "status xxx" (cs_26.08.27)
 ----------------------------------------------------------
@@ -231,7 +261,7 @@ wrapper executable:
              whitelisted word after "status "; anything else (typo, extra
              args, unknown class) falls through, unmatched, to the normal
              command path instead of running status.pl.
-  Call:      run [$^X, "$spath/tools/scripts/status.pl", $arg], \undef,
+  Call:      run [$^X, "$spath/scripts/status.pl", $arg], \undef,
              \$out, \$err, timeout( STATUS_RUN_TIMEOUT_SECS );  -- IPC::Run
              with a hard 55s timeout (see the cs_26.08.27 UPDATE note
              below; originally a bare "eval { backticks }" with no
@@ -324,3 +354,66 @@ never left running as an orphaned process racing the caller's own
 timeout. stderr is still merged into the returned text, matching the old
 "2>&1" behaviour. Verified with a standalone script (same @INC push +
 IPC::Run call against "status.pl os"): 5993 bytes returned, no error.
+
+UPDATE (cs_26.08.27, same day, Gea: "status kurzbefehl arbeitet nicht"
+follow-up -- clicking "Disk" on a member with several drives showed
+"Sources: ..." in the widget popup but NO visible AI answer, no error
+anywhere; http.log showed the /ask POST returning HTTP 200 after 13s).
+Root cause was NOT in status.pl/server.pl/socketlib.pl at all this time
+-- it was the Go daemon's provider call (go/provider.go). mode2 was a
+reasoning-capable model (DeepSeek "v4-flash") that writes its hidden
+chain-of-thought into a separate "reasoning_content" field before the
+visible answer lands in "content"; the streaming call
+(openaiSSEStream()) only ever read delta.content and sent
+"max_tokens": 1024 -- with a large prompt (one full "smartctl -a" dump
+per detected disk, status.pl's disk_status() has no cap of its own) the
+model apparently spent the ENTIRE 1024-token budget on reasoning, 0
+tokens were left for the visible answer. No transport/API error, just
+answer="".
+
+Gea's own diagnosis, verbatim: "es sollten auch groessere logs oder
+viele platten funktionieren" -- i.e. don't just raise max_tokens (that
+only moves the same failure to a bigger input), bound the INPUT too so
+this scales regardless of disk count / log size.
+
+FIX (cs-aihelp-src commit 40c3f9a):
+  - cs-aihelp.pl's action=status handler now caps what goes INTO THE AI
+    PROMPT at 12000 bytes (a local $STATUS_AI_PROMPT_MAX) -- $out itself
+    (returned in the JSON "output" field, shown in the console) is left
+    full-size; only the prompt-building copy is cut, and the cut lands
+    on the last COMPLETE "=== ... ===" section marker (status.pl's own
+    per-device/per-file separator, e.g. "=== smartctl -a /dev/sda ===")
+    so a record is never sliced in half. A truncation notice is
+    appended to the prompt text itself so the AI knows to say so rather
+    than analysing a silently partial picture.
+  - go/provider.go: max_tokens raised 1024 -> answerMaxTokens=4096 (one
+    constant, all 4 call sites: anthropic, openai buffered, the
+    openai/deepseek SSE stream, openrouter) for real headroom after a
+    reasoning phase.
+  - go/provider.go: providerAnswer()'s streaming branch now treats an
+    empty answer with a nil error as an explicit error ("empty provider
+    response ...") instead of silent success -- surfaces as a red error
+    in the widget via the normal SSE error-event path, so this failure
+    class can never be silently invisible again, whatever future model/
+    provider quirk still triggers it.
+
+DEPLOY GOTCHA (cs_26.08.27, worth knowing for next time): a running
+cs-aihelp.exe's own file cannot be overwritten on Windows while it is
+running (Copy-Item fails: "used by another process") -- but Rename-Item
+on the SAME running exe succeeds (Windows only locks the open handle,
+not the directory entry), so the deploy pattern is: rename the old exe
+out of the way (e.g. to cs-aihelp.exe.old), then copy the freshly built
+one into its place; the already-running old process keeps serving from
+its now-detached file handle until it actually exits. Restarting the
+daemon itself needs a session with the right Windows permissions --
+"cs-aihelp.exe stop" (reads the PID file, calls taskkill /PID), plain
+Stop-Process -Id, and taskkill /IM cs-aihelp.exe /F all failed with
+"Access is denied" from an unattended remote-automation shell in this
+session, even though the identical taskkill /IM approach DOES work
+there for the perl.exe backend processes (server.pl etc.) -- suggesting
+cs-aihelp.exe was started under a different/interactive Windows session
+token that only an interactive session can signal. The reliable path:
+System > Services > AI Helpdesk in the browser, Daemon "Stop" then
+"Start" -- runs in the interactive user's own session context, which
+has the needed rights, and uses the same underlying "cs-aihelp.exe
+stop/start" CLI call this section documents.

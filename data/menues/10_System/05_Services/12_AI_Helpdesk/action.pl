@@ -42,15 +42,10 @@ sub my_action {
         return;
     }
 
-    # ------------------------------------------------- ollama start/stop (Local AI)
-    if (($in{'ollama'} // '') =~ /^(start|stop)$/) {
-        my ($ok, $msg) = ($1 eq 'start') ? ai_ollama_run() : ai_ollama_stop();
-        print "<div style='color:#060;background:#dfd;border:1px solid #6a6;border-radius:4px;padding:6px 10px;display:inline-block'>"
-            . ai_esc($msg) . "</div><br><br>\n";
-        print "<script>setTimeout(function(){ window.location.href=\"$base\"; }, 1500);</script>\n";
-        &log_end;
-        return;
-    }
+    # cs_rc_26.09.02_02 (Gea: "lokale AI Einstellungen stecken im Helpdesk
+    # Menu, gehoeren da nicht hin"): Ollama start/stop moved to System >
+    # Services > AI Local Setup -- the old "ollama" in{} handler that lived
+    # here was removed along with the status tables further down.
 
     # ---------------------------------------------------------------- save
     if ($in{'answered'}) {
@@ -119,6 +114,28 @@ sub my_action {
         $kv{fallback}          = 'off';
         $kv{log}               = ai_trim($in{'cfg_log'} // 'on');
         $kv{ssrf_allow_private}= ai_trim($in{'cfg_ssrf_allow_private'} // 'no');
+        # cs_rc_26.09.02_07 (Gea: ".189 hat proxy ohne api-key, erhalte
+        # aber access denied als inhouse provider"): root cause is the
+        # SSRF guard (this same ssrf_allow_private flag, default "no") in
+        # BOTH this Perl fallback (ai_provider_call, _ai_safe_url) and the
+        # live cs-aihelp Go daemon (provider.go/ssrf.go) -- it rejects ANY
+        # private-LAN endpoint (192.168.x.x, 10.x.x.x, 172.16-31.x.x) with
+        # "endpoint not allowed (SSRF guard)", which is exactly what
+        # "Inhouse Provider" always points at by design. Nothing on this
+        # page connected that rejection to the unrelated-looking "SSRF
+        # private EP" toggle further down -- so it read as "access
+        # denied" for no visible reason. KISS: if a submitted endpoint is
+        # itself a private-LAN address, auto-enable ssrf_allow_private
+        # instead of requiring the user to discover and flip a separate
+        # field to use the one preset that's private-LAN by design. Loop-
+        # back (127.0.0.1) is unaffected -- it was already always allowed.
+        my $is_private_ep = sub {
+            my ($ep) = @_;
+            return ($ep =~ m{^https?://(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)}i) ? 1 : 0;
+        };
+        if ($is_private_ep->($kv{endpoint}) || $is_private_ep->($kv{endpoint2}) || $is_private_ep->($kv{endpoint3})) {
+            $kv{ssrf_allow_private} = 'yes';
+        }
         my $rl = ai_trim($in{'cfg_rate_limit'} // '60');
         $kv{rate_limit}        = ($rl =~ /^\d+$/ && $rl >= 0) ? $rl : '60';
         my $mc = ai_trim($in{'cfg_max_context'} // '');
@@ -238,28 +255,23 @@ sub my_action {
             . "</div><br><br>\n";
     }
 
-    # ---- Local AI (Ollama) status ----
-    my ($ollama_models, $ollama_ok) = ai_ollama_models();
-    my $ollama_ver   = ai_ollama_version();
-    my $ollama_state = $ollama_ok
-        ? "<span style='color:darkgreen'><b>running</b></span>"
-        : "<span style='color:#a00'><b>not running</b></span>";
-    my $ollama_form = sub {
-        my ($cmd, $label) = @_;
-        return "<form method='post' action='/cgi-bin/admin.pl' style='display:inline'>"
-            . "<input type='hidden' name='member' value=\"" . ai_esc($in{'member'}) . "\">"
-            . "<input type='hidden' name='id' value=\"" . ai_esc($in{'id'}) . "\">"
-            . "<input type='hidden' name='l1' value=\"" . ai_esc($in{'l1'}) . "\">"
-            . "<input type='hidden' name='l2' value=\"" . ai_esc($in{'l2'}) . "\">"
-            . "<input type='hidden' name='l3' value=\"" . ai_esc($in{'l3'}) . "\">"
-            . "<input type='hidden' name='action' value=\"" . ai_esc($in{'action'}) . "\">"
-            . "<input type='hidden' name='ollama' value=\"" . ai_esc($cmd) . "\">"
-            . "<input type='submit' value=\"" . ai_esc($label) . "\"></form>";
-    };
-    my $ollama_html = ($ollama_ver ne '' ? ai_esc($ollama_ver) . ' &nbsp; ' : '')
-        . $ollama_state . " &nbsp; "
-        . $ollama_form->('start', 'Start') . ' ' . $ollama_form->('stop', 'Stop');
-    my $ollama_base = $ENV{OLLAMA_BASE} // 'http://127.0.0.1:11434';
+    # cs_rc_26.09.22.NN (Gea: "wird bei aihelpdesk geprueft ob >=1.2.7?"):
+    # exec_access=console on a Windows member silently never executed the
+    # AI's proposed commands before v1.2.7 (ConPTY line-ending bug in
+    # console.go's execCommand() -- see the cs-aihelp CHANGELOG.md). Nothing
+    # warned about this; a member that simply never re-ran CS Tools Download
+    # would hit the exact same silent-failure saga again. $d_ver is already
+    # fetched above (ai_daemon_status()) for the "installed" daemon row.
+    if ($exa eq 'console' && !ai_console_exec_version_ok($d_ver)) {
+        my $cs_tools_link = "/cgi-bin/admin.pl?id=" . ai_esc($in{'id'}) . "&amp;member=" . ai_esc($member || '')
+            . "&amp;l1=00_about&amp;l2=08_cs_tools_download";
+        print "<div style='color:#a00;background:#fee;border:1px solid #faa;border-radius:4px;padding:6px 10px;display:inline-block;max-width:780px'>"
+            . "<b>Update required:</b> <code>exec_access=console</code> needs cs-aihelp &ge; 1.2.7 (installed: "
+            . ai_esc($d_ver || '?') . "). Versions before 1.2.7 have a Windows console-exec bug (ConPTY "
+            . "line-ending) where the AI's proposed commands never actually execute -- silently, with no error. "
+            . "Please update: <a href=\"$cs_tools_link\"><b>About &gt; CS Tools Download</b></a>."
+            . "</div><br><br>\n";
+    }
 
     # ---- hand-rolled 100%-width tables (list2table's first width segment
     # doubles as the outer <table> width AND a column width, which makes a
@@ -280,11 +292,14 @@ sub my_action {
         return "<tr><td colspan='2' style='background:#e0e0e0;padding:6px 8px;font-weight:bold;border-bottom:1px solid #ccc'>$title</td></tr>\n";
     };
 
-    # ---- table 1: Local AI (Ollama) ----
+    # ---- Local AI (Ollama/Llama-cpp) status/start/stop/options/model
+    # selection moved to System > Services > AI Local Setup, cs_rc_26.09.02_02
+    # (Gea: "lokale AI Einstellungen stecken im Helpdesk Menu, gehoeren da
+    # nicht hin, genau wie die model downloads in cs tools"). ----
     print $tbl_open;
-    print $hdr_row->('Local AI -Ollama-');
-    print $row2->('Ollama', $ollama_html);
-    print $row2->('Base', "<span style='font-family:monospace;font-size:12px'>" . ai_esc($ollama_base) . "</span> (OLLAMA_BASE)");
+    print $hdr_row->('Local AI (Ollama / Llama-cpp)');
+    print $row2->('Moved', "Service status, start/stop, options (incl. autostart) and model "
+        . "selection are now under <b>System &gt; Services &gt; AI Local Setup</b>.");
     print $tbl_close;
     print "<br>\n";
 
@@ -352,6 +367,29 @@ sub my_action {
         for my $p (@$presets) { return $p if $p->{endpoint} eq $ep; }
         return undef;
     };
+    # cs_rc_26.09.02_06 (Gea: "wenn ich inhouse provider in helpdesk
+    # setting waehle, fehlt die option die ip anzugeben"): "Inhouse
+    # Provider"'s endpoint is a fixed IP:port baked into
+    # _cfg/cs-aihelp-providers.txt (by design -- see the comment block in
+    # that file, cs_rc_26.09.01_09/_10) with NO field in this form to
+    # override it; the only way to point at a different member's cs-proxy
+    # was to hand-edit that txt file. $looks_inhouse recognizes any stored
+    # endpoint shaped like the Inhouse Provider preset (an IP/localhost
+    # host, path /v1/chat/completions) even when its host:port doesn't
+    # match the preset's literal default -- this lets provider_block()
+    # below still select the "Inhouse Provider" option (instead of falling
+    # back to unmatched/off) AND expose the host:port as an editable field.
+    my $inhouse_preset = undef;
+    for my $p (@$presets) { if ($p->{name} eq 'Inhouse Provider (OpenAI compat)') { $inhouse_preset = $p; last; } }
+    my $looks_inhouse = sub {
+        my ($ep) = @_;
+        return ($ep =~ m{^https?://((?:\d{1,3}\.){3}\d{1,3}|localhost)(?::\d+)?/v1/chat/completions$}i) ? 1 : 0;
+    };
+    my $hostport_of = sub {
+        my ($ep) = @_;
+        my ($hp) = ($ep =~ m{^https?://([^/]+)/});
+        return $hp // '';
+    };
     # cs_26.08.26_3 fix (found via test harness, live config
     # mode=provider/provider=ollama/endpoint='' on this box): a stored
     # endpoint of '' means "use ai_resolve()'s per-protocol default", NOT
@@ -375,9 +413,16 @@ sub my_action {
         my $sfx = ($slot == 3) ? '3' : (($slot == 2) ? '2' : '');
         my $effective_endpoint = ($cur_endpoint ne '') ? $cur_endpoint : ($legacy_default_ep{$cur_provider} // '');
         my $cur_preset = $preset_by_endpoint->($effective_endpoint);
+        # cs_rc_26.09.02_06: a custom (hand-edited or IP-field-edited)
+        # Inhouse Provider endpoint won't match the preset's literal
+        # default endpoint string, so $cur_preset above stays undef for
+        # it -- recognize it by shape instead so it still shows as
+        # "Inhouse Provider" (not "off") and keeps its actual IP.
+        my $is_inhouse_custom = (!$cur_preset && $cur_mode eq 'provider' && $inhouse_preset && $looks_inhouse->($effective_endpoint)) ? 1 : 0;
         my $cur_val = 'off';
         if    ($slot == 2 && $cur_mode eq '')          { $cur_val = ''; }
         elsif ($cur_mode eq 'provider' && $cur_preset) { $cur_val = $cur_preset->{name}; }
+        elsif ($is_inhouse_custom)                     { $cur_val = 'Inhouse Provider (OpenAI compat)'; }
         # mode=free or an unmatched custom endpoint from before this redesign
         # falls back to "off" in the new select -- nothing sensible to
         # preselect; pick a preset here to move on.
@@ -432,6 +477,43 @@ sub my_action {
                 . "the Settings below \"Save\" button, so click Save once to make it active")
             . "</div>";
 
+        # cs_rc_26.09.02_06 (Gea: "wenn ich inhouse provider in helpdesk
+        # setting waehle, fehlt die option die ip anzugeben"): visible,
+        # editable "IP:Port" field for the "Inhouse Provider" preset only
+        # -- every other preset keeps its endpoint hidden/fixed (KISS,
+        # cs_26.08.26_3), but Inhouse Provider's whole point is pointing at
+        # a member you choose, so its host can't reasonably stay baked in.
+        # Editing this field rewrites the hidden cfg_endpoint$sfx directly
+        # (see oninput below and csAiProviderChange's inhouse branch) --
+        # no new field is submitted, so the existing Save handler needs no
+        # changes at all.
+        my $show_inhouse_ip = ($cur_val eq 'Inhouse Provider (OpenAI compat)') ? 1 : 0;
+        my $inhouse_hostport = $is_inhouse_custom ? $hostport_of->($h_endpoint)
+                              : ($inhouse_preset ? $hostport_of->($inhouse_preset->{endpoint}) : '');
+        # cs_rc_26.09.02_12 (Gea: "statt auswahl http/https + port lediglich
+        # ein text eingabefeld anbieten, dahinter eg https://ip:8443"): the
+        # separate protocol-select + bare-IP:Port field from cs_rc_26.09.02_08
+        # is replaced by ONE plain text field holding the full scheme+host
+        # (e.g. "https://192.168.2.189:8443") -- less UI, and copy/paste
+        # from a browser address bar or cs-proxy's own status page works
+        # directly instead of having to split it into two pieces first.
+        # "check" still reuses the EXISTING live validation path
+        # (csAiFetchModels -> get_async.pl area=ai subarea=models), the
+        # same one that already drives the Model dropdown and the
+        # accepted/refused key status.
+        my $inhouse_proto = $is_inhouse_custom ? (($h_endpoint =~ m{^(https?)://}i)[0] // 'http') : 'http';
+        my $inhouse_baseurl = ($inhouse_hostport ne '') ? "$inhouse_proto://$inhouse_hostport" : '';
+        my $inhouse_ip_html = "<div id='cfg_inhousehost$slot' style='" . ($show_inhouse_ip ? '' : 'display:none;') . "margin-top:4px'>"
+            . "<input type='text' id='cfg_inhouse_url$slot' value=\"" . ai_esc($inhouse_baseurl) . "\" placeholder='https://ip:8443' style='width:220px'"
+            . " onchange='csAiInhouseUpdate($slot)'> "
+            . "<button type='button' onclick='csAiInhouseUpdate($slot)'>check</button>"
+            . $desc->("the member (or this frontend) running cs-proxy's AI edge, e.g. https://ip:8443 -- http = "
+                . "ai_listen_http (default port 8081), https = ai_listen_https (default port 8443, self-signed cert "
+                . "accepted). \"check\" saves nothing yet, it only tests reachability + key (same check as the Model "
+                . "list below) -- click \"Save AI settings\" at the bottom to make the change permanent.")
+            . "</div>";
+        $key_html .= $inhouse_ip_html;
+
         my $model_html = "<select name='cfg_model$sfx' id='cfg_model_select$slot' data-current=\"" . ai_esc($cur_model) . "\" style='width:100%'>";
         $model_html .= ($cur_model ne '')
             ? "<option value='" . ai_esc($cur_model) . "' selected>" . ai_esc($cur_model) . "</option>"
@@ -463,11 +545,37 @@ sub my_action {
     print "  else { if(mf)mf.value='provider'; if(pf)pf.value=proto; if(ef)ef.value=ep; }\n";
     print "  var kr=document.getElementById('cfg_keyrow'+slot);\n";
     print "  if(kr) kr.style.display=(val===''||val==='off'||proto==='ollama')?'none':'';\n";
+    print "  var ihr=document.getElementById('cfg_inhousehost'+slot);\n";
+    print "  if(ihr){\n";
+    print "    var isInhouse=(val==='Inhouse Provider (OpenAI compat)');\n";
+    print "    ihr.style.display=isInhouse?'':'none';\n";
+    # picking the preset fresh -> reset the visible URL field to the preset's own default scheme+host
+    print "    if(isInhouse){\n";
+    print "      var ihu=document.getElementById('cfg_inhouse_url'+slot);\n";
+    print "      var m=ep.match(/^(https?):\\/\\/([^\\/]+)\\//);\n";
+    print "      if(m && ihu){ ihu.value=m[1]+'://'+m[2]; }\n";
+    print "    }\n";
+    print "  }\n";
     print "  var kf=document.getElementById('cfg_api_key_input'+slot); if(kf) kf.value='';\n";
     print "  var st=document.getElementById('cfg_key_status'+slot);\n";
     print "  if(st){ st.textContent=keysaved?'accepted':'unset'; st.style.color=keysaved?'#060':'#888'; }\n";
     print "  var ms0=document.getElementById('cfg_model_select'+slot); if(ms0) ms0.setAttribute('data-current','');\n";
     print "  csAiFetchModels(slot, proto, ep);\n";
+    print "}\n";
+    # cs_rc_26.09.02_12: rebuild the hidden endpoint from the single
+    # scheme+host text field, then run the SAME live check the Model
+    # dropdown already uses (accepted/refused status, populated model
+    # list on success) -- "check" without a page reload or a new popup.
+    print "function csAiInhouseUpdate(slot){\n";
+    print "  var sfx=(slot===3)?'3':((slot===2)?'2':'');\n";
+    print "  var ihu=document.getElementById('cfg_inhouse_url'+slot);\n";
+    print "  var ef=document.getElementById('cfg_endpoint'+sfx); if(!ihu||!ef) return;\n";
+    print "  var base=ihu.value.trim().replace(/\\/+\$/,'');\n";
+    print "  if(!/^https?:\\/\\//i.test(base)) base='http://'+base;\n";
+    print "  var ep=base+'/v1/chat/completions';\n";
+    print "  ef.value=ep;\n";
+    print "  var ms0=document.getElementById('cfg_model_select'+slot); if(ms0) ms0.setAttribute('data-current','');\n";
+    print "  csAiFetchModels(slot, 'openai', ep);\n";
     print "}\n";
     print "var csAiKeyPopupSlot=null;\n";
     print "function csAiKeyPopupOpen(slot){\n";
@@ -627,7 +735,7 @@ sub my_action {
         [ 'Research results',    "<input type='text' name='cfg_research_max' value=\"" . ai_esc($aicfg{research_max} // '5')
                                  . "\" style='width:80px'>" . $desc->("max. results") ],
         [ 'Logging',             $sel->('cfg_log', $aicfg{log} // 'on', qw(on off)) . $desc->("on | off") ],
-        [ 'SSRF private EP',     $sel->('cfg_ssrf_allow_private', $aicfg{ssrf_allow_private} // 'no', qw(no yes)) . $desc->("yes | no") ],
+        [ 'SSRF private EP',     $sel->('cfg_ssrf_allow_private', $aicfg{ssrf_allow_private} // 'no', qw(no yes)) . $desc->("yes | no -- auto-set to \"yes\" on Save whenever any Provider slot's endpoint is itself a private-LAN address (192.168.x.x/10.x.x.x/172.16-31.x.x), e.g. \"Inhouse Provider\" -- you shouldn't normally need to touch this by hand") ],
         [ 'Rate limit (daemon)', "<input type='text' name='cfg_rate_limit' value=\"" . ai_esc($aicfg{rate_limit} // '60')
                                  . "\" style='width:80px'>" . $desc->("req/min (0 = off)") ],
         [ 'Context budget',      "<input type='text' name='cfg_max_context' value=\"" . ai_esc($aicfg{max_context} // '8000')

@@ -156,3 +156,23 @@ KSMBD DETECTION
   the line on repeated SMB-enable calls.
 ================================================================================
 
+================================================================================
+  TODO (not yet implemented -- Gea request 2026.09.09): SMB server restart
+  on Linux and Illumos after ZFS encryption unlock
+================================================================================
+
+  After a ZFS encryption key is loaded/unlocked ("enc unlock") on a Linux
+  or Illumos/OmniOS member, the SMB server needs to be restarted so the
+  newly available encrypted filesystem(s) are (re-)shared correctly:
+    Linux (ksmbd or Samba):  systemctl restart ksmbd | systemctl restart smbd
+    Illumos/OmniOS:          svcadm restart smb/server
+
+  Not yet implemented -- this is a reminder/spec only. Next session: find
+  the enc-unlock code path (the handler that processes the key-load/unlock
+  action, likely in server.pl or zfslib.pl) and trigger the appropriate
+  SMB restart for the affected member's OS after a successful unlock,
+  reusing the existing OS-detection helpers documented above (get_smb_conf()
+  / $smb / my_os()). Windows and FreeBSD not mentioned by Gea -- confirm
+  whether they need the same treatment before implementing.
+================================================================================
+
