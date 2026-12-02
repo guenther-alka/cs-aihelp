@@ -13,6 +13,11 @@ Part of the [napp-it 4ai (client-server edition)](https://napp-it.org) cluster t
 (alongside [cs-tools](https://www.napp-it.org/cs-tools_en.html))
 csweb-gui deploys and updates this manually per member menu About > Download cs-tools
 
+> Many thanks to **kta1kri**, <https://github.com/kta1kri>, for security
+> audits and hints — several of the SECURITY entries in
+> [CHANGELOG.md](CHANGELOG.md) (console session ownership, `exec_deny`
+> bypasses, `exec_mode` enforcement) trace back to reports from kta1kri.
+
 > **Version:** v1.2.7 (stable) · **License:** BSD 2-Clause · **Platform:** frontend on
 > any napp-it cs OS (FreeBSD, illumos, Linux, macOS, Solaris, Windows); the Go
 > daemon is built for 8 targets (mswin/linux/illumos/solaris/freebsd/darwin).

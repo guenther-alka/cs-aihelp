@@ -1,5 +1,77 @@
 # Changelog
 
+## v1.3.0 (2026-12-02) -- SECURITY (part 2): /console/exec now wired up and sid-scoped; closes the "Not changed here" gap from v1.2.9
+
+- **Follow-up to v1.2.9.** That entry flagged, under "Not changed here
+  (flagged for a separate decision)", that `/console/exec` and
+  `/console/ai-status` still looked up the live AI console session by
+  **member name alone** -- so even after the auth_token fix, any process
+  that could reach the (now-authenticated) daemon as the right member, or
+  any other admin session for the same member, could still drive someone
+  else's already-unlocked console. Investigating that gap also surfaced a
+  second, independent bug: there was in fact **no live Perl caller of
+  `/console/exec` at all** -- `cs-aihelp-exec.pl` always ran AI-proposed
+  commands through the older, non-interactive `&socket()` channel
+  regardless of `exec_access`, so `exec_access=console`'s documented
+  "commands run in the live, already-unlocked shell" behavior did not
+  actually happen (contradicting `cs-console.info`'s Finding 4.2, which
+  claimed this wiring was already shipped end-to-end -- that doc is
+  corrected separately).
+- **Fix, Go daemon (`cs-aihelp-src/go`)**:
+  - `console.go`: `handleConsoleExec` now requires a `sid` in its request
+    body and resolves the session via a new `authorizedAIConsoleSession
+    (member, sid)` helper -- it must be a live, gate-passed, non-closed
+    `ai=true` session whose `member` matches the request AND whose `id`
+    matches the given `sid`. Any mismatch (missing/unknown sid, wrong
+    member, human System>Console session, ungated, or closed) returns the
+    same generic error so as not to leak which part failed:
+    `"no active console session for this browser -- unlock the console
+    first (root/admin password)"`.
+  - `handleConsoleAIStatus` no longer echoes the session's `sid` in its
+    response -- that field used to let anyone who could call this route
+    with just a member name learn the secret needed to drive the console;
+    it now returns only `{ok, active}`.
+  - The `sid` itself is unchanged in how it's produced/handed out: it is
+    the same per-session id `cs-console.pl`'s `ai_open` action has always
+    returned to the browser on a successful unlock (`{ok, sid, member}`) --
+    that plumbing already existed, just wasn't being checked on `exec`.
+  - Added `console_sid_test.go` covering the new gate directly: correct
+    sid+member succeeds; missing sid, unknown sid, sid/member mismatch, a
+    human (non-AI) session, an ungated session (`relay=false`), and a
+    closed session are all rejected.
+- **Fix, Perl frontend (`csweb-gui`)**:
+  - `aihelplib.pl` (AI Helpdesk widget JS): captures the `sid` returned by
+    `ai_open` into a new `_aiConsoleSid` variable and sends it as `sid` on
+    every `/cgi-bin/cs-aihelp-exec.pl` exec call; clears it whenever the
+    console is known to be gone (status check fails/errors); on a "no
+    active console session" exec error, clears local state and
+    transparently re-prompts for the password before retrying the same
+    command, instead of leaving the user at a dead end.
+  - `cs-aihelp-exec.pl`: now actually branches on `exec_access`. Under
+    `exec_access=console` it calls the Go daemon's `/console/exec` with
+    `{member, cmd, sid}` and passes its `{ok, output|error}` straight
+    through; `exec_access=exec`/`ro` are unchanged and still use the
+    existing `&socket()` channel. `ai_exec_allowed()` (deny/allow/mode
+    gate) still runs first on every path, unchanged.
+- **Also included (same day, separate kta1kri report): `exec_deny`
+  whitespace-evasion fix, Go side.** `execDenyReason()` (console.go, the
+  Go-side mirror of `ai_exec_validate()`'s `exec_deny` check) compared
+  `cmd` and each deny entry only lowercased, never whitespace-normalized --
+  a deny entry like `zfs destroy -r` (one space) did not match a proposed
+  command containing `zfs destroy  -r` (two spaces, or a tab). Collapsed
+  whitespace on both sides of the comparison (`strings.Fields` + `Join`)
+  before matching; `aihelplib.pl`'s own copy of the same check was fixed
+  the same day for consistency. The original command is unaffected and
+  still runs as typed -- only the deny-list match is whitespace-
+  insensitive now.
+- **Not changed here**: `cs-console.info`'s Finding 4.2 still needs a
+  correction pass to stop claiming this wiring predates this release.
+- **Verification**: `go build ./...`, `go vet ./...`, `go test ./...` all
+  clean; `perl -c` clean on both modified Perl files. Live lab test
+  (open AI console, trigger an `[[ACTION]]`, confirm it now runs in the
+  live PTY session and that a second tab without the sid is correctly
+  re-prompted) still pending.
+
 ## v1.2.9 (2026-12-02) -- SECURITY: /console/* reachable without auth_token + exec_deny bypassed in console mode
 
 - **Trigger**: Gea's local-lab security report (napp-it_cs 26.12.01.11,
