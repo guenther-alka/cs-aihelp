@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-var version = "1.2.8"
+var version = "1.3.0"
 
 func main() {
 	if len(os.Args) < 2 {

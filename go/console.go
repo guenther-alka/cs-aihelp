@@ -185,6 +185,24 @@ var (
 	consoleSessions = map[string]*consoleSession{}
 )
 
+// generateSessionID returns a cryptographically random session id (hex,
+// "c" prefix kept for compatibility with cs-console.pl's `$sid =~
+// /^[a-f0-9]+$/` validation). cs_26.12.02 (security hardening, see
+// CHANGELOG.md): the previous "c"+time.Now().UnixNano() id was low-entropy
+// and time-derived -- /console/poll, /console/input and /console/stream
+// all trust sid alone (once past authConsole's IP+token gate) to pick one
+// session out of consoleSessions, so the id itself should not be
+// guessable, including by another already-authorized local caller under a
+// loosened allowed_ip (e.g. "*"). Falls back to the old scheme only if the
+// OS CSPRNG is unavailable, so a session open never hard-fails over this.
+func generateSessionID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err == nil {
+		return "c" + hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("c%x", time.Now().UnixNano())
+}
+
 // newConsoleSession dials cs-console and does the sealed session-token
 // frame (the one-time, IP-pinned auth from cs-console design C/D). The
 // gate/relay pump is started by handleConsoleOpen (cs_26.09.05: it runs
@@ -219,7 +237,7 @@ func newConsoleSession(memberIP string, port int, tokenHex, keyHex string, membe
 		return nil, fmt.Errorf("sending session token: %w", err)
 	}
 	s := &consoleSession{
-		id:      fmt.Sprintf("c%x", time.Now().UnixNano()),
+		id:      generateSessionID(),
 		member:  member,
 		ai:      ai,
 		windows: windows,
@@ -400,6 +418,37 @@ func findAIConsoleSession(member string) *consoleSession {
 	return nil
 }
 
+// authorizedAIConsoleSession returns the live, gate-passed AI console session
+// identified by sid, but only if it also belongs to member -- i.e. it is the
+// caller's own session, not merely *a* session for that member name (that
+// weaker check is what findAIConsoleSession above still provides, and is now
+// used only by handleConsoleAIStatus, which doesn't act on anything). A sid
+// is the per-browser secret handed back from cs-console.pl's ai_open action;
+// requiring it on /console/exec is what stops any other local process that
+// merely knows (or guesses) a member name from riding an admin's unlocked
+// console. Returns nil on any mismatch -- empty/unknown sid, wrong member,
+// non-AI session, or a session that never passed the gate / already closed --
+// and callers should treat all of those identically (consoleSessionNotOwned).
+// cs_26.12.02 (security fix part 2, see CHANGELOG.md).
+func authorizedAIConsoleSession(member, sid string) *consoleSession {
+	if sid == "" {
+		return nil
+	}
+	consoleMu.Lock()
+	cs := consoleSessions[sid]
+	consoleMu.Unlock()
+	if cs == nil {
+		return nil
+	}
+	cs.mu.Lock()
+	ok := cs.ai && cs.member == member && cs.relay && !cs.closed
+	cs.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return cs
+}
+
 // lineEnding returns the byte sequence that actually submits a line to
 // this session's PTY. cs_26.09.22: a Windows ConPTY session is a real
 // VT100-style terminal where Enter is CR -- a bare "\n" was CONFIRMED
@@ -541,12 +590,58 @@ func (s *server) handleConsoleAIStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active": false})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active": true, "sid": cs.id})
+	// cs_26.12.02 (security fix, part 2, see CHANGELOG.md): this used to
+	// also return "sid": cs.id -- handing the session's own secret to
+	// anyone who could call this route with just the member name, which
+	// would have defeated the sid check now added to handleConsoleExec
+	// below. The real sid is handed out exactly once, by handleConsoleOpen
+	// to whoever actually unlocked the console (cs-console.pl's ai_open);
+	// ai-status is a liveness check only from here on.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active": true})
 }
 
+// execDenyReason mirrors aihelplib.pl's ai_exec_validate() exec_deny check
+// (case-insensitive substring match, deny list entries split on "|") and
+// returns a human-readable reason if cmd is blocked, else "". cs_26.12.02.
+//
+// cs_26.12.02 (security fix part 3, external audit report to Gea, same
+// finding independently confirmed against this Go mirror): the substring
+// match compared cmd and each deny entry only lowercased, never whitespace-
+// normalized, so e.g. a deny entry "zfs destroy -r" (one space) did not
+// match a proposed command containing "zfs destroy  -r" (two spaces, or a
+// tab) -- any run of extra whitespace inside a denied phrase slipped past
+// this gate exactly as it did in aihelplib.pl's own copy of the check
+// (fixed there the same day). Fix: collapse runs of whitespace to a single
+// space on both sides of the comparison before matching; the original cmd
+// is unaffected and still runs as typed.
+func execDenyReason(deny []string, cmd string) string {
+	lc := strings.ToLower(strings.Join(strings.Fields(cmd), " "))
+	for _, d := range deny {
+		d = strings.Join(strings.Fields(d), " ")
+		if d == "" {
+			continue
+		}
+		if strings.Contains(lc, strings.ToLower(d)) {
+			return "command blocked by exec_deny: " + d
+		}
+	}
+	return ""
+}
+
+// consoleSessionNotOwned is returned whenever the caller's sid does not
+// match a live, gate-passed AI session for the given member -- whether sid
+// is missing, malformed, belongs to a different/closed session, or simply
+// doesn't exist. Deliberately the same message in every case (cs_26.12.02,
+// security fix part 2): distinguishing "wrong sid" from "no session at all"
+// would let a caller probe which members currently have an open console.
+const consoleSessionNotOwned = "no active console session for this browser -- unlock the console first (root/admin password)"
+
 // handleConsoleExec runs one AI command in the member's live console shell
-// (Phase 2). Requires an active (gate-passed) AI console session for the
-// member, which is what enforces the root/admin password gate in console mode.
+// (Phase 2). Requires the sid handed to whoever actually unlocked the
+// console (cs-console.pl's ai_open, via handleConsoleOpen) -- looking the
+// session up by member name alone (as this used to do) let any caller that
+// merely knew the member name drive ANY already-unlocked AI console on the
+// box. cs_26.12.02 (security fix part 2, see CHANGELOG.md).
 func (s *server) handleConsoleExec(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -555,6 +650,7 @@ func (s *server) handleConsoleExec(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Member string `json:"member"`
 		Cmd    string `json:"cmd"`
+		SID    string `json:"sid"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON"})
@@ -564,9 +660,19 @@ func (s *server) handleConsoleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "no command"})
 		return
 	}
-	cs := findAIConsoleSession(req.Member)
+	// cs_26.12.02 (security fix, see CHANGELOG.md): exec_deny is supposed to
+	// apply universally, including under exec_access=console (see
+	// ai_exec_validate()'s own doc comment in aihelplib.pl), but this
+	// handler never consulted it -- a denied command (e.g. "rm -rf") ran
+	// unchanged through the live console shell. Mirrors ai_exec_validate's
+	// own matching (case-insensitive substring, entries split on "|").
+	if reason := execDenyReason(s.app.Config().ExecDeny, req.Cmd); reason != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": reason})
+		return
+	}
+	cs := authorizedAIConsoleSession(req.Member, req.SID)
 	if cs == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "no active console session -- unlock the console first (root/admin password)"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": consoleSessionNotOwned})
 		return
 	}
 	output, err := cs.execCommand(req.Cmd, 60*time.Second)
