@@ -7,6 +7,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -136,6 +138,11 @@ func LoadConfig(path string) (*Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			tok, terr := generateAuthToken()
+			if terr != nil {
+				return nil, terr
+			}
+			cfg.AuthToken = tok
 			if e := cfg.Save(); e != nil {
 				return nil, e
 			}
@@ -262,7 +269,42 @@ func LoadConfig(path string) (*Config, error) {
 	if cfg.RateLimit < 0 {
 		cfg.RateLimit = 60
 	}
+	// cs_26.12.02 (security fix, see CHANGELOG.md): an empty auth_token
+	// left every /console/* route (and /ask, /reload, ...) reachable by
+	// ANY local process that can dial the loopback port -- auth()/
+	// authConsole() in server.go only check allowed_ip (empty = loopback)
+	// + this token, and with it empty the token check is a no-op. Retrofit
+	// existing installs the same way a fresh one gets one (branch above):
+	// generate + persist once, here, so every subsequent LoadConfig call
+	// (including the daemon's own `serve`) sees a real token from then on.
+	// Transparent to the Perl frontend: aihelplib.pl's ai_daemon_call()
+	// already reads auth_token from this same config file on every call
+	// and sends it as a Bearer header -- no Perl change needed.
+	if cfg.AuthToken == "" {
+		tok, terr := generateAuthToken()
+		if terr != nil {
+			return nil, terr
+		}
+		cfg.AuthToken = tok
+		if e := cfg.Save(); e != nil {
+			return nil, e
+		}
+	}
 	return cfg, nil
+}
+
+// generateAuthToken returns a random 256-bit token, hex-encoded, for the
+// daemon's Bearer auth (config key auth_token). Uses the OS CSPRNG
+// (crypto/rand); an error here means the OS RNG itself is broken, so we
+// fail the config load rather than silently falling back to a weaker,
+// guessable token (predictable-token-generation would just trade one
+// auth bypass for another).
+func generateAuthToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating auth_token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // Save writes the full config with defaults for missing keys, mode 0600.

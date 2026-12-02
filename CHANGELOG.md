@@ -1,5 +1,64 @@
 # Changelog
 
+## v1.2.9 (2026-12-02) -- SECURITY: /console/* reachable without auth_token + exec_deny bypassed in console mode
+
+- **Trigger**: Gea's local-lab security report (napp-it_cs 26.12.01.11,
+  cs-aihelp 1.2.8, cs-console 0.5.9 linux-amd64): with an admin's AI
+  Helpdesk console unlocked (`exec_access=console`, root password already
+  entered), the daemon's `/console/ai-status`, `/console/exec`,
+  `/console/poll` and `/console/input` routes accepted requests from ANY
+  local process on the box -- a plain local account (uid 1001, no napp-it
+  login) could run `curl` against `127.0.0.1:45555` directly and execute
+  arbitrary commands as root in the admin's open console, bypassing
+  `check_session()`, the admin-only check and `ai_exec_allowed()`/
+  `exec_deny` entirely (those live in the Perl CGIs; a client that talks to
+  the Go daemon directly skips them). PoC: `rm -rf` (listed in `exec_deny`)
+  still ran, and `id > /root/..._proof.txt` confirmed uid=0. CVSS 4.0
+  AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N.
+- **Root cause (`server.go`)**: `authConsole()` (and `auth()`) gate every
+  route on `allowed_ip` (empty = loopback only, the default) + a Bearer
+  `auth_token` -- but `auth_token` defaulted to **empty**, which is treated
+  as "no token required" (`subtle.ConstantTimeCompare` is skipped entirely
+  when `cfg.AuthToken == ""`). Any process able to reach the loopback port
+  was therefore fully authenticated. Separately, `handleConsoleExec`
+  (`console.go`) never consulted `cfg.ExecDeny` at all -- the Perl-side
+  `ai_exec_validate()` deny-list check (case-insensitive substring match)
+  is bypassed completely for commands that reach the console exec path
+  directly.
+- **Fix**:
+  - `config.go`: `LoadConfig` now generates a random 256-bit `auth_token`
+    (crypto/rand, hex) whenever one is missing -- both for a brand-new
+    config and, as a one-time retrofit, for an existing config that still
+    has `auth_token=` empty -- and persists it via the existing 0600
+    `Save()`/`lockdownConfigFile()` path. Transparent to the Perl frontend:
+    `aihelplib.pl`'s `ai_daemon_call()` already reads `auth_token` from
+    this same config file on every call and sends it as `Bearer <token>`.
+  - `console.go`: `handleConsoleExec` now runs the proposed command through
+    a new `execDenyReason()` (mirrors `ai_exec_validate`'s case-insensitive
+    substring match over `|`-separated `exec_deny` entries) before calling
+    `execCommand()`, and refuses with the same kind of message Perl would
+    give.
+  - `console.go` (hardening): session ids are now a cryptographically
+    random 128-bit value (`generateSessionID()`, `crypto/rand`) instead of
+    `"c"+time.Now().UnixNano()` -- `/console/poll`, `/console/input` and
+    `/console/stream` all trust `sid` alone (once past the IP+token gate)
+    to pick one session, so the id itself should not be guessable.
+  - **Not changed here (flagged for a separate decision)**: `/console/exec`
+    and `/console/ai-status` look a session up by `member` name alone, with
+    no per-session secret of their own (only `auth_token`, now mandatory,
+    gates them) -- this is an intentional part of the existing design (the
+    Helpdesk backend checks `ai-status` statelessly, not via the `sid` its
+    own `/console/open` call got), but it does mean any caller holding the
+    shared `auth_token` can drive any member's open AI console session.
+    Tying `/console/exec` to a session-specific secret (e.g. one minted at
+    `/console/open` and threaded back through the Perl CGI rather than
+    looked up by `member`) would need a protocol change on the
+    `cs-console.pl` side too and was left untouched pending Gea's review.
+- **Changed files**: `go/config.go`, `go/console.go`, `go/main.go`
+  (version), `VERSION`.
+- Rebuilt with Go 1.27.2 (go.mod toolchain), `go vet` + `go test ./...`
+  clean.
+
 ## v1.2.8 (2026-10-18, Go only) -- rebuilt with Go 1.27.2 (security fixes)
 
 - Rebuilt with Go 1.27.2 (fixes in crypto/tls, net/http, net/textproto, html/template, os and the go command). No functional changes.

@@ -185,6 +185,24 @@ var (
 	consoleSessions = map[string]*consoleSession{}
 )
 
+// generateSessionID returns a cryptographically random session id (hex,
+// "c" prefix kept for compatibility with cs-console.pl's `$sid =~
+// /^[a-f0-9]+$/` validation). cs_26.12.02 (security hardening, see
+// CHANGELOG.md): the previous "c"+time.Now().UnixNano() id was low-entropy
+// and time-derived -- /console/poll, /console/input and /console/stream
+// all trust sid alone (once past authConsole's IP+token gate) to pick one
+// session out of consoleSessions, so the id itself should not be
+// guessable, including by another already-authorized local caller under a
+// loosened allowed_ip (e.g. "*"). Falls back to the old scheme only if the
+// OS CSPRNG is unavailable, so a session open never hard-fails over this.
+func generateSessionID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err == nil {
+		return "c" + hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("c%x", time.Now().UnixNano())
+}
+
 // newConsoleSession dials cs-console and does the sealed session-token
 // frame (the one-time, IP-pinned auth from cs-console design C/D). The
 // gate/relay pump is started by handleConsoleOpen (cs_26.09.05: it runs
@@ -219,7 +237,7 @@ func newConsoleSession(memberIP string, port int, tokenHex, keyHex string, membe
 		return nil, fmt.Errorf("sending session token: %w", err)
 	}
 	s := &consoleSession{
-		id:      fmt.Sprintf("c%x", time.Now().UnixNano()),
+		id:      generateSessionID(),
 		member:  member,
 		ai:      ai,
 		windows: windows,
@@ -544,6 +562,23 @@ func (s *server) handleConsoleAIStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active": true, "sid": cs.id})
 }
 
+// execDenyReason mirrors aihelplib.pl's ai_exec_validate() exec_deny check
+// (case-insensitive substring match, deny list entries split on "|") and
+// returns a human-readable reason if cmd is blocked, else "". cs_26.12.02.
+func execDenyReason(deny []string, cmd string) string {
+	lc := strings.ToLower(cmd)
+	for _, d := range deny {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if strings.Contains(lc, strings.ToLower(d)) {
+			return "command blocked by exec_deny: " + d
+		}
+	}
+	return ""
+}
+
 // handleConsoleExec runs one AI command in the member's live console shell
 // (Phase 2). Requires an active (gate-passed) AI console session for the
 // member, which is what enforces the root/admin password gate in console mode.
@@ -562,6 +597,16 @@ func (s *server) handleConsoleExec(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Cmd == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "no command"})
+		return
+	}
+	// cs_26.12.02 (security fix, see CHANGELOG.md): exec_deny is supposed to
+	// apply universally, including under exec_access=console (see
+	// ai_exec_validate()'s own doc comment in aihelplib.pl), but this
+	// handler never consulted it -- a denied command (e.g. "rm -rf") ran
+	// unchanged through the live console shell. Mirrors ai_exec_validate's
+	// own matching (case-insensitive substring, entries split on "|").
+	if reason := execDenyReason(s.app.Config().ExecDeny, req.Cmd); reason != "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": reason})
 		return
 	}
 	cs := findAIConsoleSession(req.Member)
