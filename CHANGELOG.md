@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.3.1 (2026-12-28) -- local Ollama models without a GPU
+
+- **Thinking off for Ollama** (`"think": false`, on the OpenAI-compatible path `reasoning_effort: none`). Reasoning models such as
+  Qwen 3.5 thought for minutes before the first visible word: over 60 s instead of 5 s for one sentence (i7-6700, no GPU). A model or
+  server that refuses the field gets the request again without it.
+- **Time limit for Ollama 600 s** (was 120/180 s): reading a prompt of 2200 tokens alone takes about one minute without a GPU.
+- **Fix: `cs-aihelp ask` and every request without streaming failed with provider = ollama**, because `"stream": false` was missing
+  and the streamed answer could not be parsed.
+- **Built with Go 1.27.4** (before 1.27.2), CI and release use the same version.
+
 ## v1.3.0 (2026-12-02) -- SECURITY (part 2): /console/exec now wired up and sid-scoped; closes the "Not changed here" gap from v1.2.9
 
 **Test-suite fix (same day, found while syncing `data/` for this release):**

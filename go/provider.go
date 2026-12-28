@@ -251,7 +251,14 @@ func callProvider(cfg *Config, system string, msgs []chatMsg) (string, error) {
 	if kind != "ollama" && cfg.APIKey != "" {
 		hdr["Authorization"] = "Bearer " + cfg.APIKey
 	}
-	b, st, err := postJSON(client, ep, body, hdr, 120*time.Second)
+	var b []byte
+	var st int
+	var err error
+	if kind == "ollama" {
+		b, st, err = ollamaPostJSON(ep, body)
+	} else {
+		b, st, err = postJSON(client, ep, body, hdr, 120*time.Second)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -440,22 +447,63 @@ func providerAnswer(cfg *Config, system string, msgs []chatMsg, emit tokenEmitte
 	return callProvider(cfg, system, msgs)
 }
 
+// ollamaTimeout: a local model without a GPU reads the prompt slowly (about 40 tokens/s
+// on an i7-6700), 120/180 s are too short for it.
+const ollamaTimeout = 600 * time.Second
+
+// ollamaPost POSTs to Ollama with "think": false. Reasoning models (qwen3.5 and others)
+// otherwise think for minutes before the first visible word (measured: over 60 s instead
+// of 5 s for one sentence). A server or model that refuses the field gets the request without it.
+func ollamaPost(ep string, body map[string]any) (*http.Response, error) {
+	body["think"] = false
+	if !strings.Contains(ep, "/api/chat") { // OpenAI-compatible path of Ollama
+		delete(body, "think")
+		body["reasoning_effort"] = "none"
+	}
+	for {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(b))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: ollamaTimeout}).Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_, t := body["think"]
+		_, r := body["reasoning_effort"]
+		if resp.StatusCode != http.StatusBadRequest || !(t || r) {
+			return resp, nil
+		}
+		resp.Body.Close()
+		delete(body, "think")
+		delete(body, "reasoning_effort")
+	}
+}
+
+// ollamaPostJSON: like postJSON, for the answer in one piece ("stream": false; without it
+// /api/chat streams and the answer could not be parsed).
+func ollamaPostJSON(ep string, body map[string]any) ([]byte, int, error) {
+	body["stream"] = false
+	resp, err := ollamaPost(ep, body)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	return b, resp.StatusCode, err
+}
+
 // ollamaNDJSONStream POSTs /api/chat with stream:true and emits the
 // message.content tokens as NDJSON lines arrive.
 func ollamaNDJSONStream(ep, model, system string, msgs []chatMsg, emit tokenEmitter) (string, error) {
 	all := []chatMsg{{Role: "system", Content: system}}
 	all = append(all, msgs...)
-	b, _ := json.Marshal(map[string]any{"model": model, "messages": all, "stream": true})
-	req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(b))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	// cs_rc_26.09.02_14: same fix as httpClientForEndpoint() above -- this
-	// ad-hoc client (local/free-mode Ollama NDJSON streaming) had no
-	// Timeout either, so a stuck local Ollama daemon could hang a chat
-	// request forever too. Same 180s ceiling for consistency.
-	resp, err := (&http.Client{Timeout: 180 * time.Second}).Do(req)
+	resp, err := ollamaPost(ep, map[string]any{"model": model, "messages": all, "stream": true})
 	if err != nil {
 		return "", err
 	}
@@ -597,7 +645,7 @@ func freeOllama(cfg *Config, system string, msgs []chatMsg) (string, error) {
 	all := []chatMsg{{Role: "system", Content: system}}
 	all = append(all, msgs...)
 	body := map[string]any{"model": model, "messages": all, "stream": false}
-	cb, cst, err := postJSON(&http.Client{}, base+"/api/chat", body, nil, 120*time.Second)
+	cb, cst, err := ollamaPostJSON(base+"/api/chat", body)
 	if err != nil || cst != http.StatusOK {
 		return "", errors.New("ollama chat failed")
 	}
